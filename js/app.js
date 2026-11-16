@@ -1,7 +1,7 @@
 import { CONFIG } from '../config.js';
-import * as api from './sheets.js?v=53';
-import * as cal from './calendar.js?v=53';
-import { parseItems, colLetter, keyOfDate, dateOfKey, toNumber, serializeDays, newId, FIELDS } from './parse.js?v=53';
+import * as api from './sheets.js?v=54';
+import * as cal from './calendar.js?v=54';
+import { parseItems, colLetter, keyOfDate, dateOfKey, toNumber, serializeDays, newId, FIELDS } from './parse.js?v=54';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -37,7 +37,12 @@ const state = {
   plan: null,
   // Google Calendar: status is idle | ok | off | error.
   cal: { status: 'idle', message: '', calendars: [], byDay: {}, calId: '', lastSync: 0, syncing: false, loadedRange: '' },
-  view: ({ grades: 'exams' })[store.get('pg.view')] || store.get('pg.view') || 'today', // Grades was a tab in builds 25 to 35
+  // The app always opens on the Now screen of the Today tab.
+  view: 'today',
+  dayMode: 'focus', // focus (the Now screen) | full (the whole day)
+  skipped: new Set(), // Now items sent to the back with Later, until the app is reopened
+  nowFront: null, // a Now item brought to the front from the list
+  nowRestOpen: false,
   day: todayKey(),
   taskFilter: 'open',
   loadedAt: 0,
@@ -69,7 +74,7 @@ const app = $('#app');
 // opening, and whenever the app comes back to the screen, it asks for the
 // published version without any cache; if a newer one is out, it reloads at a
 // fresh address so every file is fetched new.
-const BUILD = '52';
+const BUILD = '54';
 
 async function checkForUpdate() {
   try {
@@ -720,7 +725,7 @@ const subjectVar = (name) => { const i = subjectIndex(name); return i >= 0 ? `va
 // ---------- Shell ----------
 
 const VIEWS = [
-  ['today', 'Day', 'day'],
+  ['today', 'Today', 'day'],
   ['timeline', 'Timeline', 'grid'],
   ['exams', 'Exams', 'flag'],
   ['tasks', 'Tasks', 'list'],
@@ -1068,9 +1073,12 @@ function scheduleExamEnd() {
 
 function renderDayPage() {
   const view = $('#view-today');
+  view.classList.toggle('is-now', state.dayMode === 'focus');
+  if (state.dayMode === 'focus') { view.innerHTML = renderFocus(); return; }
   if (!$('#day-head', view)) view.innerHTML = `
     <div class="day-head" id="day-head">
       <div class="day-nav-top">
+        <button class="chip-btn now-back" data-action="back-now">${ICON.left}Now</button>
         <span class="month" id="day-month"></span>
         <span class="spacer"></span>
         <button class="chip-btn" id="day-today" data-action="go-today">Today</button>
@@ -1123,6 +1131,8 @@ function markStripDay(k) {
 function selectDay(k, { fromStrip = false, smooth = true } = {}) {
   k = clampDay(k);
   if (!state.plan.dayByKey[k]) return;
+  // Opening a day from the Timeline or elsewhere leaves the Now screen.
+  if (state.dayMode === 'focus') { state.dayMode = 'full'; state.day = k; renderDayPage(); return; }
   const changed = k !== state.day;
   const dir = k > state.day ? 'next' : 'prev';
   state.day = k;
@@ -1199,6 +1209,213 @@ function setFold(panel, open) {
   panel?.toggleAttribute('inert', !open);
 }
 
+// ---------- Now: the start screen ----------
+// Opening the app shows one thing: what to do next today, with Done and Later.
+// The rest of today is folded under it, then one line for the nearest deadline
+// and quiet links to the Inbox and the whole day. Nothing else competes for
+// attention; the full Day view is one tap away.
+
+// Today's queue, in order: P1 tasks, study, readings, then the other tasks
+// (timed ones by time). Later sends an item to the back of the queue until the
+// app is reopened; tapping one in the list brings it to the front.
+function nowQueue(k = todayKey()) {
+  const byTime = (a, b) => (a.time || '99').localeCompare(b.time || '99');
+  const tasks = tasksOn(k).filter((t) => t.status.status === 'open');
+  const p1 = tasks.filter((t) => t.status.prio === 'P1').sort(byTime);
+  const rest = tasks.filter((t) => t.status.prio !== 'P1').sort(byTime);
+  const study = studyOn(k)
+    .map(({ item, hours }) => ({ kind: 'study', id: 'study:' + item.subject, item, hours, logged: loggedOn(item.subject, k) }))
+    .filter((s) => s.logged < s.hours);
+  const reads = readingsOn(k).filter((r) => r.status.status === 'open');
+  const out = [
+    ...p1.map((t) => ({ kind: 'task', id: t.id, item: t })),
+    ...study,
+    ...reads.map((r) => ({ kind: 'reading', id: r.id, item: r })),
+    ...rest.map((t) => ({ kind: 'task', id: t.id, item: t })),
+  ];
+  const front = out.filter((x) => x.id === state.nowFront);
+  const later = out.filter((x) => state.skipped.has(x.id) && x.id !== state.nowFront);
+  return [...front, ...out.filter((x) => !front.includes(x) && !later.includes(x)), ...later];
+}
+
+// How much of today is finished, for the progress dots.
+function nowDone(k = todayKey()) {
+  const tasks = tasksOn(k).filter((t) => t.status.status === 'done').length;
+  const reads = readingsOn(k).filter((r) => r.status.status === 'done').length;
+  const study = studyOn(k).filter(({ item, hours }) => loggedOn(item.subject, k) >= hours).length;
+  return tasks + reads + study;
+}
+
+// Open tasks and readings from earlier days. They wait quietly in the Inbox
+// instead of piling up as red "late" lists on the Day page.
+function inboxItems() {
+  const tk = todayKey();
+  return [
+    ...allTasks().filter((t) => isOverdue(t)),
+    ...readings().filter((r) => r.status.status === 'open' && r.start && r.start < tk),
+  ].sort((a, b) => (taskDue(b) || '').localeCompare(taskDue(a) || ''));
+}
+
+// The nearest exam or deadline still to come.
+function nextDeadline(tk) {
+  const now = new Date().toTimeString().slice(0, 5);
+  const upcoming = (e) => e.start && (e.start > tk || (e.start === tk && (!e.time || e.time > now)));
+  return [
+    ...nextExams(tk).map((e) => ({ kind: 'Exam', title: e.title || e.subject, start: e.start, time: e.time })),
+    ...ofType('event').filter((e) => /deadline/i.test(e.subject) && upcoming(e)).map((e) => ({ kind: 'Deadline', title: e.title, start: e.start, time: e.time })),
+  ].sort((a, b) => (a.start + (a.time || '')).localeCompare(b.start + (b.time || '')))[0];
+}
+
+// The next timed thing on today's calendars, sheet events included.
+function nextTimedToday(tk) {
+  const now = new Date().toTimeString().slice(0, 5);
+  return [
+    ...ofType('event').filter((e) => e.start === tk && e.time && e.time > now).map((e) => ({ time: e.time, title: e.title })),
+    ...calEventsOn(tk).filter((e) => !e.allDay && e.time && e.time > now).map((e) => ({ time: e.time, title: e.title })),
+  ].sort((a, b) => a.time.localeCompare(b.time))[0];
+}
+
+const nowTitle = (x) => (x.kind === 'study' ? x.item.subject : x.item.status.title);
+
+function nowMeta(x) {
+  if (x.kind === 'study') return [`${fmtH(x.hours - x.logged)} h of study`, x.logged ? `${fmtH(x.logged)} h done` : ''].filter(Boolean).join(' · ');
+  const t = x.item;
+  if (x.kind === 'reading') return [t.subject, t.hours ? fmtH(t.hours) + ' h' : ''].filter(Boolean).join(' · ');
+  return [t.time, t.phase, t.subject, t.hours ? fmtH(t.hours) + ' h' : ''].filter(Boolean).join(' · ');
+}
+
+const nowColor = (x) => (x.kind === 'task' ? 'var(--accent)' : subjectVar(x.kind === 'study' ? x.item.subject : x.item.subject));
+
+function nowCard(x) {
+  const kind = x.kind === 'study' ? 'Study' : x.kind === 'reading' ? 'Reading' : x.item.status.prio === 'P1' ? 'Task · Important' : 'Task';
+  const note = x.kind === 'task' ? x.item.status.note : '';
+  const open = x.kind === 'study' ? `data-action="log-hours" data-subject="${esc(x.item.subject)}" data-day="${todayKey()}"` : `data-action="edit-task" data-id="${x.item.id}"`;
+  return `
+    <section class="now-card" style="--c:${nowColor(x)}" data-now="${esc(x.id)}">
+      <button class="now-open" ${open}>
+        <span class="now-kind">${esc(kind)}</span>
+        <span class="now-title">${esc(nowTitle(x))}</span>
+        ${nowMeta(x) ? `<span class="now-meta">${esc(nowMeta(x))}</span>` : ''}
+        ${note ? `<span class="now-note">${esc(note)}</span>` : ''}
+      </button>
+      <div class="now-actions">
+        <button class="now-done" data-action="now-done" data-key="${esc(x.id)}">${ICON.check}Done</button>
+        <button class="now-later" data-action="now-later" data-key="${esc(x.id)}">Later</button>
+      </div>
+    </section>`;
+}
+
+function renderFocus() {
+  const tk = todayKey();
+  const q = nowQueue(tk);
+  const [next, ...rest] = q;
+  const done = nowDone(tk);
+  const total = done + q.length;
+  const inbox = inboxItems();
+  const dl = nextDeadline(tk);
+  const ev = nextTimedToday(tk);
+  const dlIn = dl ? daysBetween(tk, dl.start) : 0;
+  const dlWhen = dl ? [dlIn === 0 ? 'today' : dlIn === 1 ? 'tomorrow' : `in ${dlIn} days`, dl.time].filter(Boolean).join(', ') : '';
+  return `
+    <div class="now">
+      <p class="now-date">${esc(longLabel(tk))}</p>
+      <h1 class="now-head">${next ? 'Next up' : 'Today'}</h1>
+      ${next ? nowCard(next) : `
+        <section class="now-card is-clear">
+          <span class="now-tick" aria-hidden="true">${ICON.check}</span>
+          <span class="now-title">${total ? 'All done for today' : 'Nothing planned for today'}</span>
+          <span class="now-meta">${inbox.length ? 'If you have energy left, pick one thing from the Inbox.' : 'Enjoy the rest of the day.'}</span>
+        </section>`}
+      ${total > 1 ? `<div class="now-progress" role="img" aria-label="${done} of ${total} done today">${Array.from({ length: total }, (_, i) => `<i class="${i < done ? 'is-done' : ''}"></i>`).join('')}<span>${done} of ${total} done</span></div>` : ''}
+      ${rest.length ? `
+        <button class="fold now-fold ${state.nowRestOpen ? 'is-open' : ''}" data-action="toggle-rest" aria-expanded="${state.nowRestOpen}">${ICON.down}Rest of today<span class="now-count">${rest.length}</span></button>
+        ${foldPanel(state.nowRestOpen, `<ul class="now-list">${rest.map((x) => `
+          <li><button class="now-row" data-action="now-pick" data-key="${esc(x.id)}" style="--c:${nowColor(x)}">
+            <i class="now-dot" aria-hidden="true"></i>
+            <span class="now-row-main"><span class="now-row-title">${esc(nowTitle(x))}</span>${nowMeta(x) ? `<span class="now-row-meta">${esc(nowMeta(x))}</span>` : ''}</span>
+          </button></li>`).join('')}</ul>`)}` : ''}
+      <div class="now-foot">
+        ${ev ? `<p class="now-line"><span class="now-line-k">Calendar</span><span>${esc(ev.time)} ${esc(ev.title)}</span></p>` : ''}
+        ${dl ? `<p class="now-line ${dlIn <= 1 ? 'is-soon' : ''}"><span class="now-line-k">${esc(dl.kind)}</span><span><b>${esc(dlWhen.charAt(0).toUpperCase() + dlWhen.slice(1))}</b> · ${esc(dl.title)}</span></p>` : ''}
+        <div class="now-links">
+          <button class="now-link" data-action="inbox">Inbox${inbox.length ? `<span class="now-count">${inbox.length}</span>` : ''}</button>
+          <button class="now-link" data-action="whole-day">Whole day${ICON.right}</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function nowFind(key) {
+  return nowQueue().find((x) => x.id === key);
+}
+
+function nowDoneAction(key) {
+  const x = nowFind(key);
+  if (!x) return;
+  if (state.nowFront === key) state.nowFront = null;
+  state.skipped.delete(key);
+  const card = $(`#view-today .now-card[data-now="${CSS.escape(key)}"]`);
+  const go = () => (x.kind === 'study' ? setLogged(x.item.subject, todayKey(), x.hours) : setTaskStatus(x.item, 'done'));
+  if (!card || reducedMotion()) return go();
+  card.classList.add('is-leaving');
+  setTimeout(go, 260);
+}
+
+function nowLater(key) {
+  const x = nowFind(key);
+  if (!x) return;
+  if (state.nowFront === key) state.nowFront = null;
+  state.skipped.add(key);
+  const card = $(`#view-today .now-card[data-now="${CSS.escape(key)}"]`);
+  const go = () => { render(); toast(`Later: ${nowTitle(x)}`); };
+  if (!card || reducedMotion()) return go();
+  card.classList.add('is-deferring');
+  setTimeout(go, 220);
+}
+
+function setDayMode(mode) {
+  state.dayMode = mode;
+  if (mode === 'full') state.day = clampDay(todayKey());
+  renderDayPage();
+  $('#page-today')?.scrollTo({ top: 0 });
+}
+
+// ---------- Inbox ----------
+
+function inboxSheet() {
+  const list = inboxItems();
+  openSheet(`
+    ${sheetHead('Inbox', list.length ? 'From earlier days. Tick off what is done, or give it a day.' : '')}
+    ${list.length ? `<ul class="inbox-list">${list.map((t) => `
+      <li class="inbox-row" data-row="${t.id}">
+        <button type="button" class="check" data-action="inbox-done" data-id="${t.id}" role="checkbox" aria-checked="false" aria-label="Mark as done: ${esc(t.status.title)}">${ICON.check}</button>
+        <span class="inbox-body">
+          <span class="task-title">${esc(t.status.title)}</span>
+          <span class="task-meta">${esc([t.type === 'reading' ? 'Reading' : t.phase, t.subject, 'from ' + shortLabel(taskDue(t))].filter(Boolean).join(' · '))}</span>
+        </span>
+        <span class="inbox-acts">
+          <button type="button" class="chip-btn" data-action="inbox-move" data-id="${t.id}" data-when="0">Today</button>
+          <button type="button" class="chip-btn" data-action="inbox-move" data-id="${t.id}" data-when="1">Tomorrow</button>
+        </span>
+      </li>`).join('')}</ul>` : '<p class="empty">The Inbox is empty.</p>'}
+    ${sheetActions('Close')}`, () => {});
+}
+
+// An Inbox row leaves the list in place, so the sheet stays open.
+function inboxResolve(item, how) {
+  const row = $(`#dialog .inbox-row[data-row="${CSS.escape(item.id)}"]`);
+  if (how === 'done') setTaskStatus(item, 'done');
+  else moveTask(item, addDays(todayKey(), Number(how)));
+  if (!row) return;
+  row.classList.add('is-leaving');
+  setTimeout(() => {
+    row.remove();
+    const left = $$('#dialog .inbox-row').length;
+    const sub = $('#dialog .dlg-sub');
+    if (!left) { $('#dialog .inbox-list')?.insertAdjacentHTML('afterend', '<p class="empty">The Inbox is empty.</p>'); if (sub) sub.textContent = ''; }
+  }, 280);
+}
+
 function renderToday() {
   const k = state.day;
   const isToday = k === todayKey();
@@ -1211,10 +1428,8 @@ function renderToday() {
   const tasks = tasksOn(k);
   const open = tasks.filter((t) => t.status.status === 'open');
   const done = tasks.filter((t) => t.status.status === 'done');
-  const overdue = isToday ? allTasks().filter((t) => isOverdue(t) && !tasks.includes(t)) : [];
   const reads = readingsOn(k);
   const readsDone = reads.filter((r) => r.status.status === 'done').length;
-  const readsLate = isToday ? readings().filter((r) => r.status.status === 'open' && r.start && r.start < k) : [];
   const events = ofType('event').filter((e) => coversDay(e, k)).sort((a, b) => (a.time || '').localeCompare(b.time || ''));
   const calEvents = calEventsOn(k);
   const exercise = exerciseOn(k);
@@ -1241,12 +1456,12 @@ function renderToday() {
             : `<button class="chip" style="--c:${subjectVar(s.subject)}" data-action="hours" data-id="${s.id}" data-day="${k}" data-delta="1" aria-label="Add 1 hour of ${esc(s.subject)}">${esc(s.subject)}</button>`).join('')}</div></div></div>
         </div>` : ''}`)}
 
-    ${reads.length || readsLate.length ? `
+    ${reads.length ? `
     ${fold('reading', `
         <h2>Reading</h2>
         <span class="block-meta">${reads.length ? `${readsDone} of ${reads.length} done, ${fmtH(reads.reduce((n, r) => n + r.hours, 0))} h` : ''}</span>
       `, `      <ul class="task-list">${reads.map((r) => taskRow(r, { hideDate: true, reading: true })).join('')}</ul>
-      ${readsLate.length ? `<h3 class="sub is-alert">Not read yet</h3><ul class="task-list">${readsLate.map((r) => taskRow(r, { reading: true })).join('')}</ul>` : ''}`)}` : ''}
+`)}` : ''}
 
     ${fold('tasks', `
         <h2>Tasks</h2>
@@ -1255,7 +1470,7 @@ function renderToday() {
       ${done.length ? `
         <button class="fold ${state.showDone ? 'is-open' : ''}" data-action="toggle-done" aria-expanded="${state.showDone}">${ICON.down}${plural(done.length, 'done task')}</button>
         ${foldPanel(state.showDone, `<ul class="task-list">${done.map((t) => taskRow(t, { hideDate: true })).join('')}</ul>`)}` : ''}
-      ${overdue.length ? `<h3 class="sub is-alert">Overdue</h3><ul class="task-list">${overdue.map((t) => taskRow(t)).join('')}</ul>` : ''}
+      ${isToday && inboxItems().length ? `<button class="now-link day-inbox" data-action="inbox">Inbox<span class="now-count">${inboxItems().length}</span><small>Unfinished items from earlier days</small></button>` : ''}
       <button class="add-btn" data-action="add-task" data-day="${k}">${ICON.plus}Add a task for ${esc(relDay(k).toLowerCase().startsWith('to') || relDay(k) === 'Yesterday' ? relDay(k).toLowerCase() : 'this day')}</button>`)}
 
     ${fold('calendar', `<h2>Calendar</h2><span class="block-meta">${calMeta()}</span>`, `      ${events.map((e) => eventLine(e, k)).join('')}
@@ -1273,7 +1488,6 @@ function renderToday() {
     ${other.length ? `
     ${fold('other', `<h2>Other</h2>`, `      <ul class="task-list">${other.map((o) => taskRow(o, { hideDate: true })).join('')}</ul>`)}` : ''}
     </div>
-    <p class="hint day-hint">Press and hold a section, then drag it to move it.</p>
   `;
 }
 
@@ -1380,7 +1594,7 @@ function taskRow(t, { hideDate = false, reading = false } = {}) {
       </button>
       ${done
         ? `<span class="due is-done">${st.doneOn ? 'Done ' + esc(st.doneOn) : 'Done'}</span>`
-        : hideDate && !overdue ? '' : `<button class="due ${overdue ? 'is-late' : ''}" data-action="move-task" data-id="${t.id}" aria-label="Change date">${due ? (overdue ? `${plural(lateBy, 'day')} late` : esc(relDay(due))) : 'No date'}</button>`}
+        : hideDate && !overdue ? '' : `<button class="due ${overdue ? 'is-inbox' : ''}" data-action="move-task" data-id="${t.id}" aria-label="Change date">${due ? (overdue ? `From ${esc(shortLabel(due))}` : esc(relDay(due))) : 'No date'}</button>`}
     </li>`;
 }
 
@@ -1827,7 +2041,7 @@ function renderTasks() {
   const shown = tasks.filter((t) => f === 'all' || t.status.status === f);
 
   const groups = [
-    ['Overdue', (t) => isOverdue(t)],
+    ['Inbox', (t) => isOverdue(t)],
     ['Today', (t) => taskDue(t) === tk],
     ['Tomorrow', (t) => taskDue(t) === addDays(tk, 1)],
     ['Next 7 days', (t) => taskDue(t) > addDays(tk, 1) && taskDue(t) <= addDays(tk, 7)],
@@ -1863,7 +2077,7 @@ function renderTasks() {
     ${f !== 'done' ? renderFlagsBlock() : ''}
     ${sections.map(([label, list]) => `
       <section class="block">
-        <h2 class="group ${label === 'Overdue' ? 'is-alert' : ''}">${label}<span>${list.length}</span></h2>
+        <h2 class="group">${label}<span>${list.length}</span></h2>
         <ul class="task-list">${list.map((t) => taskRow(t)).join('')}</ul>
       </section>`).join('') || `<p class="empty">${f === 'done' ? 'Nothing marked done yet.' : 'Nothing to do. Add a task above.'}</p>`}
     <p class="hint">Tasks live in the Items table of your sheet and also appear in your Personal Gantt calendar.</p>`;
@@ -2727,6 +2941,21 @@ document.addEventListener('click', (ev) => {
       return goToPage('today', true);
     }
     case 'go-today': return goDay(clampDay(todayKey()));
+    case 'now-done': return nowDoneAction(el.dataset.key);
+    case 'now-later': return nowLater(el.dataset.key);
+    case 'now-pick': state.nowFront = el.dataset.key; state.skipped.delete(el.dataset.key); state.nowRestOpen = false; render(); return $('#page-today')?.scrollTo({ top: 0, behavior: reducedMotion() ? 'auto' : 'smooth' });
+    case 'toggle-rest': {
+      const open = (state.nowRestOpen = !state.nowRestOpen);
+      el.classList.toggle('is-open', open);
+      el.setAttribute('aria-expanded', String(open));
+      setFold(el.nextElementSibling, open);
+      return;
+    }
+    case 'inbox': return inboxSheet();
+    case 'inbox-done': return item && inboxResolve(item, 'done');
+    case 'inbox-move': return item && inboxResolve(item, el.dataset.when);
+    case 'whole-day': return setDayMode('full');
+    case 'back-now': return setDayMode('focus');
     case 'hours': return item && setHours(item, el.dataset.day, toNumber(item.cells[el.dataset.day]) + Number(el.dataset.delta));
     case 'edit-hours': return item && editHours(item, el.dataset.day);
     case 'toggle-task': return item && toggleTask(item);
@@ -2847,16 +3076,26 @@ document.addEventListener('keydown', (ev) => {
   if (!state.plan || dialog.open) return;
   if (ev.target.closest('input, textarea')) return;
   if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-  if (state.view !== 'today') return;
+  if (state.view !== 'today' || state.dayMode === 'focus') return;
   const days = state.plan.days;
   const i = days.findIndex((d) => d.key === state.day) + (ev.key === 'ArrowLeft' ? -1 : 1);
   if (days[i]) goDay(days[i].key);
 });
 
+let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') { flush(); return; }
+  if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); flush(); return; }
   checkForUpdate();
   if (!state.plan) return;
+  // Back after half an hour or more: start again on the Now screen.
+  if (hiddenAt && Date.now() - hiddenAt > 30 * 60000 && !$('#dialog')?.open) {
+    state.dayMode = 'focus';
+    state.skipped.clear();
+    state.nowFront = null;
+    state.day = todayKey();
+    goToPage('today', false);
+    render();
+  }
   api.ensureToken().then((ok) => {
     if (!ok) return renderSignIn('Your session ended. Sign in again to continue.');
     if (Date.now() - state.loadedAt > 120000 && !writes.size && !inflight) refresh();

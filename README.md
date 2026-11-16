@@ -1,6 +1,6 @@
 # Personal Gantt
 
-A small web app over the "Personal Gantt" Google Sheet: a day view with study hours, readings, tasks, calendar events and the next exam countdown, a scrollable timeline, exam cards and a task list. Changes are written straight back to the sheet, and the whole plan is mirrored in a "Personal Gantt" Google calendar.
+A small web app over the "Personal Gantt" Google Sheet: a Now screen with the one next thing to do, a day view with study hours, readings, tasks, calendar events and the next exam countdown, a scrollable timeline, exam cards and a task list. Changes are written straight back to the sheet, and the whole plan is mirrored in a "Personal Gantt" Google calendar.
 
 The site holds code only. The sheet and calendars are read in the browser after Google sign-in, so the data stays private even though the site is public.
 
@@ -79,6 +79,12 @@ Any task, reading, event or exam, any day of planned study (from the subject's h
 | result, new_when | What the run did, and the new date and time |
 
 The daily scheduled run moves every pending flag to a later date that fits (for `study`, it moves that day's planned hours in the row's `days` to a later day before the subject's exam), then marks it `done` with a one-line result, or `skipped` with the reason. The Tasks page lists pending flags and those handled in the last three days. Removing a flag sets it to `cancelled`.
+
+## Now and the Inbox
+
+The app opens on **Now**, the Today tab's start screen. It shows one card for the next thing to do today, with **Done** and **Later**. The order is: P1 tasks, then each study subject planned for today, then readings, then the other tasks (timed ones by time). Done on a study card logs the planned hours; Later sends the card to the back of the queue until the app is reopened. The rest of today is folded under the card (tap one to bring it to the front), followed by one line for the next timed calendar item, one line for the nearest exam or deadline, and links to the Inbox and the **Whole day** (the full Day view, with a **Now** button to come back). Returning to the app after 30 minutes or more starts again on Now.
+
+The **Inbox** holds open tasks and readings dated before today. They no longer appear as overdue lists on the Day view; each can be ticked off or moved to today or tomorrow from the Inbox sheet. On the Tasks tab they are grouped as Inbox.
 
 ## Exams
 
